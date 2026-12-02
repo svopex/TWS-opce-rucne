@@ -6,11 +6,12 @@ import asyncio
 import json
 import tempfile
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
 
-from tests.fake_ib import NAN, OPTION_CONID, UNDERLYING_CONID
+from tests.fake_ib import OPTION_CONID, UNDERLYING_CONID
 from tests.zaklad import ZakladEnginu, cizi_obchod, cizi_stav
 from tws_rucne.models import (
     SELL_SCOPE_ALL,
@@ -452,20 +453,20 @@ class TestNakup(ZakladEnginu):
         self.assertEqual(prikaz.action, "BUY")
         self.assertEqual(prikaz.orderType, "LMT")
         self.assertEqual(prikaz.totalQuantity, 3)
-        self.assertAlmostEqual(prikaz.lmtPrice, 3.20)
+        self.assertEqual(prikaz.lmtPrice, Decimal("3.20"))
         self.assertEqual(prikaz.orderRef, f"TWSRUCNE:{position.id}:buy")
         self.assertEqual(position.state, PositionState.BUYING)
 
     async def test_nakup_za_mid_zada_limit_na_stred(self):
         await self.nakup(kind="mid")
         # Střed 3,10 už na rastru 0,05 leží, zaokrouhlení jej nezmění
-        self.assertAlmostEqual(self.ib.placed[-1].order.lmtPrice, 3.10)
+        self.assertEqual(self.ib.placed[-1].order.lmtPrice, Decimal("3.10"))
 
     async def test_limit_se_zaokrouhli_na_minimalni_tik(self):
         self.ib.price_bid, self.ib.price_ask = 3.00, 3.17
         await self.nakup(kind="mid")
         # Střed 3,085 se zaokrouhlí na nejbližší násobek pěti centů
-        self.assertAlmostEqual(self.ib.placed[-1].order.lmtPrice, 3.10)
+        self.assertEqual(self.ib.placed[-1].order.lmtPrice, Decimal("3.10"))
 
     async def test_nakup_bez_kotace_selze(self):
         self.ib.price_bid = self.ib.price_ask = None
@@ -544,21 +545,21 @@ class TestProdej(ZakladEnginu):
         prikaz = self.ib.placed[-1].order
         self.assertEqual(prikaz.action, "SELL")
         self.assertEqual(prikaz.totalQuantity, 3)
-        self.assertAlmostEqual(prikaz.lmtPrice, 3.00)
+        self.assertEqual(prikaz.lmtPrice, Decimal("3.00"))
         self.assertEqual(prikaz.orderRef, f"TWSRUCNE:{position.id}:sell1")
         self.assertEqual(position.state, PositionState.SELLING)
 
     async def test_prodej_vseho_za_mid(self):
         position = await self.nakup_vyplnen(quantity=3)
         await self.engine.sell(position.id, "mid", SELL_SCOPE_ALL)
-        self.assertAlmostEqual(self.ib.placed[-1].order.lmtPrice, 3.10)
+        self.assertEqual(self.ib.placed[-1].order.lmtPrice, Decimal("3.10"))
         self.assertIn("(MID)", position.message)
 
     async def test_prodej_vseho_za_ask(self):
         # Kdo nespěchá, nechá příkaz čekat na poptávku a spread inkasuje
         position = await self.nakup_vyplnen(quantity=3)
         await self.engine.sell(position.id, "ask", SELL_SCOPE_ALL)
-        self.assertAlmostEqual(self.ib.placed[-1].order.lmtPrice, 3.20)
+        self.assertEqual(self.ib.placed[-1].order.lmtPrice, Decimal("3.20"))
         self.assertIn("(ASK)", position.message)
 
     async def test_prodej_zakladni_pozice_nechava_runner(self):
@@ -649,12 +650,12 @@ class TestZuctovaniProdejniCeny(ZakladEnginu):
         await self.engine.sell(position.id, "bid", SELL_SCOPE_ALL)
         prikaz = position.sell_trade
         # Vyplněno je, průměrná cena zatím ne
-        self.ib.fill(prikaz, 3, NAN)
+        self.ib.fill(prikaz, 3, None)
         await self.tik()
         self.assertEqual(position.state, PositionState.SELLING)
 
         # Jakmile cena dorazí, zúčtuje se s ní a pozice se uzavře
-        prikaz.orderStatus.avgFillPrice = 3.55
+        prikaz.orderStatus.avgFillPrice = Decimal("3.55")
         await self.tik()
         self.assertEqual(position.state, PositionState.CLOSED)
         self.assertAlmostEqual(position.sold_value, 3 * 3.55)
@@ -666,13 +667,13 @@ class TestZuctovaniProdejniCeny(ZakladEnginu):
         await self.engine.sell(position.id, "bid", SELL_SCOPE_ALL)
         prikaz = position.sell_trade
         # Částečné vyplnění bez ceny se zúčtuje odhadem podle limitu
-        self.ib.fill(prikaz, 2, NAN, status="Submitted")
+        self.ib.fill(prikaz, 2, None, status="Submitted")
         await self.tik()
         self.assertEqual(position.sold_quantity, 2)
         self.assertAlmostEqual(position.sold_value, 2 * position.sell_limit)
 
         # Skutečná cena přepíše odhad, i když se počet kusů nezměnil
-        prikaz.orderStatus.avgFillPrice = 3.40
+        prikaz.orderStatus.avgFillPrice = Decimal("3.40")
         await self.tik()
         self.assertEqual(position.sold_quantity, 2)
         self.assertAlmostEqual(position.sold_value, 2 * 3.40)
@@ -682,7 +683,7 @@ class TestZuctovaniProdejniCeny(ZakladEnginu):
         position = await self.nakup_vyplnen(quantity=3)
         await self.engine.sell(position.id, "bid", SELL_SCOPE_ALL)
         limit = position.sell_limit
-        self.ib.fill(position.sell_trade, 3, NAN)
+        self.ib.fill(position.sell_trade, 3, None)
         with mock.patch("tws_rucne.engine.FILL_PRICE_WAIT_SEC", 0.0):
             await self.tik()
             await self.tik()
@@ -746,7 +747,7 @@ class TestPreceneniPrikazu(ZakladEnginu):
         # V TWS je pořád jediný příkaz, jen s novou cenou
         self.assertEqual(len(self.ib.placed), 1)
         self.assertEqual(self.ib.placed[-1].order.orderId, puvodni_id)
-        self.assertAlmostEqual(self.ib.placed[-1].order.lmtPrice, 3.50)
+        self.assertEqual(self.ib.placed[-1].order.lmtPrice, Decimal("3.50"))
         self.assertAlmostEqual(position.buy_limit, 3.50)
         self.assertEqual(position.state, PositionState.BUYING)
 
@@ -845,7 +846,7 @@ class TestOchranaProtiDvojimuPrikazu(ZakladEnginu):
         await self.engine.buy("AAPL", 3, "C", "ask", reprice_id=position.id)
 
         prikaz = self.ib.placed[-1].order
-        self.assertAlmostEqual(prikaz.lmtPrice, 3.50)
+        self.assertEqual(prikaz.lmtPrice, Decimal("3.50"))
         # Celkový objem zůstává tři kusy, dva z nich jsou už nakoupené
         self.assertEqual(prikaz.totalQuantity, 3)
         self.assertEqual(position.state, PositionState.BUYING)
@@ -860,7 +861,7 @@ class TestOchranaProtiDvojimuPrikazu(ZakladEnginu):
             await self.engine.buy("AAPL", 2, "C", "ask", reprice_id=position.id)
         # Příkaz zůstal nedotčený
         self.assertEqual(self.ib.placed[-1].order.totalQuantity, 4)
-        self.assertAlmostEqual(self.ib.placed[-1].order.lmtPrice, 3.10)
+        self.assertEqual(self.ib.placed[-1].order.lmtPrice, Decimal("3.10"))
 
     async def test_castecne_vyplneny_prodej_lze_precenit(self):
         position = await self.nakup_vyplnen(quantity=4)
@@ -874,7 +875,7 @@ class TestOchranaProtiDvojimuPrikazu(ZakladEnginu):
         await self.engine.sell(position.id, "bid", SELL_SCOPE_ALL, reprice=True)
 
         prikaz = self.ib.placed[-1].order
-        self.assertAlmostEqual(prikaz.lmtPrice, 3.20)
+        self.assertEqual(prikaz.lmtPrice, Decimal("3.20"))
         # Objem příkazu musí pokrýt i dva už prodané kusy, jinak jej TWS odmítne
         self.assertEqual(prikaz.totalQuantity, 4)
         self.assertEqual(position.open_quantity, 2)
@@ -968,7 +969,7 @@ class TestProdejSPrirazkou(ZakladEnginu):
         position = await self.nakup_vyplnen(quantity=3, cena=4.00)
         # Nákup 4,00 o 5 % výš je 4,20, zisk 0,20 krát 300
         await self.engine.sell(position.id, "markup", SELL_SCOPE_ALL, markup_pct=5.0)
-        self.assertAlmostEqual(self.ib.placed[-1].order.lmtPrice, 4.20)
+        self.assertEqual(self.ib.placed[-1].order.lmtPrice, Decimal("4.20"))
         self.assertAlmostEqual(position.sell_markup_pct, 5.0)
         self.assertIn("přirážka +5 %", position.message)
         self.assertIn("zisk 60 USD", position.message)
@@ -977,7 +978,7 @@ class TestProdejSPrirazkou(ZakladEnginu):
         position = await self.nakup_vyplnen(quantity=3, cena=2.60)
         # ASK 3,20 o 5 % výš je 3,36, na rastru 0,05 tedy 3,35; zisk 0,75 krát 300
         await self.engine.sell(position.id, "markup", SELL_SCOPE_ALL, markup_pct=5.0)
-        self.assertAlmostEqual(self.ib.placed[-1].order.lmtPrice, 3.35)
+        self.assertEqual(self.ib.placed[-1].order.lmtPrice, Decimal("3.35"))
         self.assertIn("zisk 225 USD", position.message)
 
     async def test_prirazka_jde_i_u_zakladni_pozice(self):
@@ -986,7 +987,7 @@ class TestProdejSPrirazkou(ZakladEnginu):
         prikaz = self.ib.placed[-1].order
         self.assertEqual(prikaz.totalQuantity, 2)
         # Nákup 4,00 o 3 % výš je 4,12, na rastru 0,05 tedy 4,10
-        self.assertAlmostEqual(prikaz.lmtPrice, 4.10)
+        self.assertEqual(prikaz.lmtPrice, Decimal("4.10"))
 
     async def test_preceneni_umi_prejit_na_jinou_prirazku(self):
         position = await self.nakup_vyplnen(quantity=3, cena=4.00)
@@ -1011,7 +1012,7 @@ class TestProdejSPrirazkou(ZakladEnginu):
         position = await self.nakup_vyplnen(quantity=3, cena=4.00)
         self.ib.price_bid = self.ib.price_ask = None
         await self.engine.sell(position.id, "markup", SELL_SCOPE_ALL, markup_pct=5.0)
-        self.assertAlmostEqual(self.ib.placed[-1].order.lmtPrice, 4.20)
+        self.assertEqual(self.ib.placed[-1].order.lmtPrice, Decimal("4.20"))
 
 
 class TestUklidPrehledu(ZakladEnginu):

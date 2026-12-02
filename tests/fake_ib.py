@@ -8,6 +8,7 @@ ib_async; nahrazují se pouze metody, které komunikují se sítí.
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 
 from ib_async import (
     CommissionReport,
@@ -30,9 +31,6 @@ from tws_rucne.ib_service import IBService, PositionInfo
 # Identifikátory kontraktů používané v testech
 UNDERLYING_CONID = 265598
 OPTION_CONID = 700001
-
-# Nevyplněná hodnota tržních dat - stejně jako ji posílá ib_async
-NAN = float("nan")
 
 
 class FakeIBService(IBService):
@@ -179,24 +177,24 @@ class FakeIBService(IBService):
         if contract is None:
             return None
 
-        # Ceny se nastavují až po vytvoření Tickeru - ib_async je v __post_init__
-        # přepisuje na nevyplněné hodnoty, konstruktorem je předat nelze
-        ticker = Ticker(contract=contract)
+        # Nevyplněnou cenu drží ib_async 3.0 jako None, stejně jako test
         if contract.conId == UNDERLYING_CONID:
-            ticker.last = NAN if self.price_underlying is None else self.price_underlying
-            return ticker
+            return Ticker(contract=contract, last=self.price_underlying)
 
         # Kotace konkrétního striku má přednost před společnými cenami
         bid, ask, delta = self.strike_quotes.get(
             contract.strike, (self.price_bid, self.price_ask, self.greek_delta)
         )
-        ticker.bid = NAN if bid is None else bid
-        ticker.ask = NAN if ask is None else ask
-        ticker.last = NAN if self.price_last is None else self.price_last
-        ticker.close = NAN if self.price_close is None else self.price_close
-        if delta is not None:
-            ticker.modelGreeks = OptionComputation(tickAttrib=0, delta=delta)
-        return ticker
+        return Ticker(
+            contract=contract,
+            bid=bid,
+            ask=ask,
+            last=self.price_last,
+            close=self.price_close,
+            modelGreeks=(
+                OptionComputation(tickAttrib=0, delta=delta) if delta is not None else None
+            ),
+        )
 
     # --- příkazy ---
 
@@ -263,18 +261,22 @@ class FakeIBService(IBService):
         self,
         trade: Trade,
         quantity: int,
-        price: float,
+        price: float | None,
         status: str = "Filled",
         commission: float = 0.0,
     ) -> None:
         """
         Simuluje vyplnění příkazu v TWS. Nenulová provize navíc založí záznam
         exekuce, ze kterého ji engine přebírá stejně jako z ostré služby.
+
+        Množství a ceny se ukládají jako Decimal, stejně jako je plní
+        ib_async 3.0 - testy tak odhalí míchání Decimal s float v aplikaci.
+        Cena None znamená, že průměrnou cenu TWS zatím neposlala.
         """
         trade.orderStatus.status = status
-        trade.orderStatus.filled = quantity
-        trade.orderStatus.remaining = max(0, int(trade.order.totalQuantity) - quantity)
-        trade.orderStatus.avgFillPrice = price
+        trade.orderStatus.filled = Decimal(quantity)
+        trade.orderStatus.remaining = max(Decimal(0), trade.order.totalQuantity - quantity)
+        trade.orderStatus.avgFillPrice = None if price is None else Decimal(str(price))
         if commission:
             self.record_commission(trade, commission)
 
@@ -291,7 +293,9 @@ class FakeIBService(IBService):
             Fill(
                 contract=trade.contract,
                 execution=execution,
-                commissionReport=CommissionReport(execId=exec_id, commission=commission),
+                commissionReport=CommissionReport(
+                    execId=exec_id, commissionAndFees=Decimal(str(commission))
+                ),
                 time=datetime.now(),
             )
         )

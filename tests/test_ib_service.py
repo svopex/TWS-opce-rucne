@@ -12,14 +12,37 @@ import asyncio
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ib_async import Contract, ContractDetails, Order, OrderStatus, Stock, Ticker, Trade
+from ib_async import (
+    CommissionReport,
+    Contract,
+    ContractDetails,
+    Execution,
+    Fill,
+    LimitOrder,
+    Order,
+    OrderStatus,
+    Position,
+    Stock,
+    Ticker,
+    Trade,
+)
 
+from tests.fake_ib import FakeIBService
 from tws_rucne.config import AppConfig
-from tws_rucne.ib_service import IBService, order_ref
+from tws_rucne.ib_service import (
+    IBService,
+    filled_quantity,
+    order_has_terms,
+    order_ref,
+    set_order_terms,
+    to_float,
+    valid_price,
+)
 from tws_rucne.ui import linka_varuje, stari_text, stav_linky_text
 
 
@@ -125,16 +148,13 @@ class TestCiziPrikazy(unittest.IsolatedAsyncioTestCase):
 def vloz_ticker(sluzba: IBService, conid: int = 265598, **hodnoty) -> Stock:
     """
     Vloží do služby kontrakt s předvyplněnými tržními daty.
-    Hodnoty se nastavují až po vytvoření Tickeru - ib_async je v __post_init__
-    přepisuje na nevyplněné, takže konstruktorem je předat nelze.
+    Nevyplněné hodnoty drží ib_async 3 jako None, stejně jako je nechá test.
 
     conid odlišuje kontrakty, když test potřebuje víc odběrů naráz.
     """
     kontrakt = Stock("AAPL", "SMART", "USD")
     kontrakt.conId = conid
-    ticker = Ticker(contract=kontrakt)
-    for nazev, hodnota in hodnoty.items():
-        setattr(ticker, nazev, hodnota)
+    ticker = Ticker(contract=kontrakt, **hodnoty)
     sluzba._tickers[kontrakt.conId] = ticker
     return kontrakt
 
@@ -297,3 +317,121 @@ class TestOvereniOpce(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await self.sluzba.qualify_option("AMD", "20261111", 522.5, "C")
         self.assertEqual(self.spojeni.dotazu, 2)
+
+
+class TestPrevoduHodnotIbAsync(unittest.TestCase):
+    """
+    ib_async 3 vrací ceny a množství jako Decimal a nevyplněnou hodnotu jako
+    None. Aplikace počítá ve float, převod na hranici musí obojí zvládnout.
+    """
+
+    def test_decimal_se_prevede_na_float(self):
+        self.assertEqual(to_float(Decimal("3.15")), 3.15)
+        self.assertIsInstance(to_float(Decimal("3.15")), float)
+
+    def test_nevyplnena_ani_nesmyslna_hodnota_neni_cislo(self):
+        for hodnota in (None, Decimal("NaN"), float("nan"), True, "3.15"):
+            self.assertIsNone(to_float(hodnota), hodnota)
+
+    def test_cena_musi_byt_kladna(self):
+        self.assertEqual(valid_price(Decimal("3.20")), 3.20)
+        self.assertIsNone(valid_price(Decimal("-1")))
+        self.assertIsNone(valid_price(None))
+
+    def test_prikaz_bez_vyplneni_ma_nula_kusu(self):
+        # Čerstvý stav příkazu má v ib_async 3 filled=None, ne nulu
+        self.assertEqual(filled_quantity(OrderStatus()), 0)
+        self.assertEqual(filled_quantity(OrderStatus(filled=Decimal("2"))), 2)
+
+    def test_shoda_ceny_a_poctu_prikazu(self):
+        # LimitOrder ukládá cenu jako Decimal, porovnává se ale s floatem
+        order = LimitOrder("BUY", 3, 3.10)
+        self.assertTrue(order_has_terms(order, 3.10, 3))
+        self.assertFalse(order_has_terms(order, 3.15, 3))
+        self.assertFalse(order_has_terms(order, 3.10, 4))
+
+    def test_nove_podminky_prikazu_jsou_decimal(self):
+        # Přiřazení atributu Order na Decimal nepřevádí - musí to udělat aplikace
+        order = LimitOrder("BUY", 3, 3.10)
+        set_order_terms(order, 3.15, 4)
+        self.assertEqual(order.lmtPrice, Decimal("3.15"))
+        self.assertEqual(order.totalQuantity, Decimal(4))
+        self.assertTrue(order_has_terms(order, 3.15, 4))
+
+
+class TestRuseniPrikazu(unittest.TestCase):
+    """Zrušení odchází do TWS jen u příkazu, který ještě může něco udělat."""
+
+    def setUp(self) -> None:
+        # Náhrada TWS je připojená a odeslaná zrušení si zaznamenává
+        self.sluzba = FakeIBService(AppConfig())
+
+    def test_zivy_prikaz_se_zrusi(self):
+        self.sluzba.cancel(prikaz(800001, status="Submitted"))
+        self.assertEqual(len(self.sluzba.cancelled), 1)
+
+    def test_ruseny_prikaz_se_znovu_nerusi(self):
+        # ib_async 3 řadí PendingCancel mezi aktivní stavy; druhé zrušení by
+        # ale TWS odmítla hlášením
+        self.sluzba.cancel(prikaz(800001, status="PendingCancel"))
+        self.assertEqual(self.sluzba.cancelled, [])
+
+    def test_vyplneny_prikaz_se_nerusi(self):
+        self.sluzba.cancel(prikaz(800001, status="Filled"))
+        self.assertEqual(self.sluzba.cancelled, [])
+
+
+def vyplneni(exec_id: str, ref: str, provize: Decimal | None) -> Fill:
+    """Vyplnění příkazu se zprávou o provizi, jak je hlásí ib_async 3."""
+    return Fill(
+        contract=Contract(secType="OPT", conId=800001),
+        execution=Execution(execId=exec_id, orderRef=ref),
+        commissionReport=CommissionReport(execId=exec_id, commissionAndFees=provize),
+        time=datetime.now(timezone.utc),
+    )
+
+
+class TestProvizi(unittest.TestCase):
+    """Provize se čtou z pole commissionAndFees, které je Decimal nebo None."""
+
+    def test_provize_aplikace_se_prevezmou(self):
+        sluzba = IBService(AppConfig())
+        sluzba._raw_fills = lambda: [
+            vyplneni("E1", order_ref("AAPL-1", "buy"), Decimal("0.65")),
+            # Zpráva o provizi zatím nedorazila
+            vyplneni("E2", order_ref("AAPL-1", "sell1"), None),
+            # Cizí příkaz se přeskakuje
+            vyplneni("E3", "", Decimal("1.00")),
+        ]
+        self.assertEqual(sluzba.commissions(), {"AAPL-1": {"E1": ("buy", 0.65)}})
+
+
+class FalesnePozice:
+    """Náhrada ib_async.IB, která vrací předem připravené pozice účtu."""
+
+    def __init__(self, pozice: list[Position]) -> None:
+        self._pozice = pozice
+
+    def positions(self) -> list[Position]:
+        return list(self._pozice)
+
+
+class TestDrzenychPozic(unittest.TestCase):
+    """Množství pozice je v ib_async 3 Decimal, aplikace ho dostane jako float."""
+
+    def test_opcni_pozice_se_prevede(self):
+        opce = Contract(secType="OPT", conId=800001, symbol="AAPL", localSymbol="AAPL-800001")
+        akcie = Contract(secType="STK", conId=265598, symbol="AAPL")
+        prazdna = Contract(secType="OPT", conId=800002, symbol="AAPL")
+        sluzba = IBService(AppConfig())
+        sluzba.ib = FalesnePozice(
+            [
+                Position("DU000000", opce, position=Decimal("2")),
+                Position("DU000000", akcie, position=Decimal("100")),
+                Position("DU000000", prazdna, position=Decimal("0")),
+            ]
+        )
+        drzene = sluzba.known_positions()
+        self.assertEqual(list(drzene), [800001])
+        self.assertEqual(drzene[800001].quantity, 2.0)
+        self.assertIsInstance(drzene[800001].quantity, float)

@@ -20,7 +20,16 @@ from zoneinfo import ZoneInfo
 
 from . import calc, store
 from .config import AppConfig
-from .ib_service import IBService, PositionInfo, order_ref, valid_price
+from .ib_service import (
+    IBService,
+    PositionInfo,
+    filled_quantity,
+    order_has_terms,
+    order_ref,
+    set_order_terms,
+    to_float,
+    valid_price,
+)
 from .models import (
     RIGHT_LABELS,
     SELL_SCOPES,
@@ -377,7 +386,7 @@ class ManualEngine:
             )
             preview.strike = strike
             preview.option = option
-            preview.min_tick = detaily.minTick or 0.01
+            preview.min_tick = to_float(detaily.minTick) or 0.01
 
             # Kotace vybrané opce - z nich se počítají limitní ceny tlačítek
             await self._subscribe_option(option)
@@ -606,7 +615,7 @@ class ManualEngine:
 
                 await self._subscribe_option(option)
                 kandidat = self._quote_candidate(
-                    preview, strike, option, detaily.minTick or 0.01
+                    preview, strike, option, to_float(detaily.minTick) or 0.01
                 )
                 kandidati.append(kandidat)
                 if kandidat.cost is not None and kandidat.cost <= max_cost:
@@ -1015,7 +1024,7 @@ class ManualEngine:
         position.buy_kind = kind
         # Beze změny ceny i počtu není co upravovat. Zbytečná modifikace by
         # příkaz v TWS jen znovu poslala do fronty a mohl by ztratit pořadí.
-        if order.lmtPrice == limit and int(order.totalQuantity) == mnozstvi:
+        if order_has_terms(order, limit, mnozstvi):
             position.touch(
                 f"Nákupní příkaz zůstává beze změny: {mnozstvi} ks za LMT "
                 f"{cislo_text(limit)}."
@@ -1026,8 +1035,7 @@ class ManualEngine:
             self._persist()
             return position
 
-        order.lmtPrice = limit
-        order.totalQuantity = mnozstvi
+        set_order_terms(order, limit, mnozstvi)
         # Odeslání příkazu se stejným orderId znamená v TWS jeho modifikaci
         position.buy_trade = self.ib.place(position.option_contract, order)
         position.quantity = mnozstvi
@@ -1069,7 +1077,7 @@ class ManualEngine:
             raise ValueError(
                 f"{popis} příkaz je ve stavu {status.status} - TWS jeho úpravu nedovolí."
             )
-        return int(status.filled)
+        return filled_quantity(status)
 
     def _refresh_orders(self) -> bool:
         """
@@ -1229,7 +1237,7 @@ class ManualEngine:
         position.sell_scope = scope
         position.sell_markup_pct = markup_pct
         # Beze změny ceny i počtu se do TWS nic neposílá - viz přecenění nákupu
-        if order.lmtPrice == limit and int(order.totalQuantity) == celkem:
+        if order_has_terms(order, limit, celkem):
             position.touch(
                 f"Prodejní příkaz zůstává beze změny: {quantity} ks za LMT "
                 f"{cislo_text(limit)}{_popis_vysledku(position, limit, quantity)}."
@@ -1239,8 +1247,7 @@ class ManualEngine:
             self._persist()
             return position
 
-        order.lmtPrice = limit
-        order.totalQuantity = celkem
+        set_order_terms(order, limit, celkem)
         position.sell_trade = self.ib.place(position.option_contract, order)
         position.sell_limit = limit
         position.sell_quantity = celkem
@@ -1306,11 +1313,11 @@ class ManualEngine:
             # nezdrží ani o jedno kolo
             status = position.buy_trade.orderStatus
             for _ in range(int(TRANSFER_CANCEL_WAIT_SEC / TRANSFER_POLL_SEC)):
-                if status.filled >= 1 or status.status in DEAD_ORDER_STATES:
+                if filled_quantity(status) >= 1 or status.status in DEAD_ORDER_STATES:
                     break
                 await asyncio.sleep(TRANSFER_POLL_SEC)
 
-            if status.filled >= 1:
+            if filled_quantity(status) >= 1:
                 raise ValueError(
                     f"Příkaz se mezitím vyplnil - pozice drží {puvodni} a na "
                     f"{novy} se nepřepisuje."
@@ -1625,7 +1632,7 @@ class ManualEngine:
             return False
 
         status = trade.orderStatus
-        vyplneno = int(status.filled)
+        vyplneno = filled_quantity(status)
         cena = valid_price(status.avgFillPrice) or position.buy_limit
 
         zmena = False
@@ -1673,7 +1680,7 @@ class ManualEngine:
             return False
 
         status = trade.orderStatus
-        vyplneno = int(status.filled)
+        vyplneno = filled_quantity(status)
         # Dokud skutečná průměrná cena nedorazí, počítá se s limitní cenou
         skutecna = valid_price(status.avgFillPrice)
         cena = skutecna or position.sell_limit
@@ -1902,7 +1909,7 @@ class ManualEngine:
         position.option_contract = option
         position.option_conid = option.conId
         position.underlying_conid = position.underlying_contract.conId
-        position.min_tick = detaily.minTick or position.min_tick
+        position.min_tick = to_float(detaily.minTick) or position.min_tick
         position.subscribed = False
         self._subscribe(position)
 

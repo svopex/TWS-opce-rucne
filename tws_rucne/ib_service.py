@@ -11,6 +11,7 @@ import math
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -28,6 +29,7 @@ from ib_async import (
     Trade,
 )
 
+from .calc import is_price
 from .config import AppConfig
 from .oer import OrderEfficiency
 
@@ -48,6 +50,11 @@ ACCOUNT_TIMEOUT_SEC = 5.0
 # Příprava zadání běží po každé změně formuláře, takže bez této lhůty by
 # do TWS šel dotaz při každém stisku klávesy.
 FOREIGN_ORDERS_CACHE_SEC = 5.0
+
+# Stavy, ve kterých má smysl příkaz rušit. Od ib_async 3.0 patří PendingCancel
+# mezi aktivní stavy (vyplnění může ještě dorazit), zrušení je ale už na cestě
+# a druhé by TWS odmítla hlášením, které by uživateli vyskočilo na obrazovku.
+CANCELLABLE_STATES = OrderStatus.ActiveStates - {OrderStatus.PendingCancel}
 
 
 def order_ref(position_id: str, druh: str) -> str:
@@ -79,16 +86,70 @@ class PositionInfo:
     symbol: str
 
 
-def valid_price(value: float | None) -> float | None:
+def to_float(value: Any) -> float | None:
     """
-    Ověří, že cena z TWS je použitelná.
-    TWS posílá u chybějících kotací NaN nebo -1, takové hodnoty se zahazují.
+    Převede číselnou hodnotu z ib_async na float.
+
+    Od verze 3.0 knihovna vrací ceny a množství příkazů, exekucí i pozic jako
+    Decimal a nevyplněnou hodnotu jako None. Aplikace počítá ve float, proto
+    se převádí tady na hranici s knihovnou - smíchání Decimal s float by
+    jinak skončilo výjimkou TypeError.
+
+    Vrací None pro nevyplněnou, nečíselnou nebo nekonečnou hodnotu (NaN).
     """
-    if value is None or not isinstance(value, (int, float)):
+    # bool je podtřída int, jako číslo se ale brát nesmí; None neprojde isinstance
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
         return None
-    if not math.isfinite(value) or value <= 0:
-        return None
-    return float(value)
+    cislo = float(value)
+    return cislo if math.isfinite(cislo) else None
+
+
+def valid_price(value: Any) -> float | None:
+    """
+    Ověří, že cena z TWS je použitelná, a vrátí ji jako float.
+    Chybějící kotace přichází jako None, -1 nebo NaN - takové hodnoty se zahazují.
+    """
+    cena = to_float(value)
+    return cena if is_price(cena) else None
+
+
+def to_quantity(value: Any) -> int:
+    """
+    Převede množství z ib_async (Decimal nebo None) na celé číslo kusů.
+    Nevyplněné množství se bere jako nula.
+    """
+    return int(to_float(value) or 0)
+
+
+def filled_quantity(status: OrderStatus) -> int:
+    """
+    Počet vyplněných kusů příkazu.
+    ib_async 3.0 drží u příkazu bez vyplnění None místo nuly, proto ten převod.
+    """
+    return to_quantity(status.filled)
+
+
+def order_has_terms(order: Order, limit: float, quantity: int) -> bool:
+    """
+    Má příkaz už přesně tuto limitní cenu a celkový počet kusů?
+
+    Cena příkazu je v ib_async Decimal, srovnává se proto ve float - přímé
+    srovnání Decimal('3.1') == 3.1 by vyšlo nepravdivě a do TWS by
+    odcházely zbytečné modifikace.
+    """
+    return to_float(order.lmtPrice) == limit and to_quantity(order.totalQuantity) == quantity
+
+
+def set_order_terms(order: Order, limit: float, quantity: int) -> None:
+    """
+    Nastaví příkazu novou limitní cenu a celkový počet kusů.
+
+    Order převádí číselná pole na Decimal jen v konstruktoru, prosté
+    přiřazení atributu ne. Převod přes str() drží cenu přesně tak, jak ji
+    obchodník vidí (Decimal(3.1) by nesl binární nepřesnost float).
+    """
+    order.lmtPrice = Decimal(str(limit))
+    order.totalQuantity = Decimal(quantity)
 
 
 class IBService:
@@ -468,11 +529,11 @@ class IBService:
         bid = valid_price(ticker.bid)
         ask = valid_price(ticker.ask)
 
-        # Delta z modelu TWS, při nedostupnosti z posledního obchodu nebo kotací
-        delta = None
+        # Delta z modelu TWS, při nedostupnosti z posledního obchodu nebo kotací;
+        # bez žádné použitelné hodnoty zůstane z posledního průchodu None
         for greeks in (ticker.modelGreeks, ticker.lastGreeks, ticker.bidGreeks, ticker.askGreeks):
-            if greeks is not None and greeks.delta is not None and math.isfinite(greeks.delta):
-                delta = float(greeks.delta)
+            delta = to_float(greeks.delta) if greeks is not None else None
+            if delta is not None:
                 break
 
         return bid, ask, delta
@@ -553,9 +614,8 @@ class IBService:
         """Zruší dříve zadaný příkaz, pokud je v TWS ještě aktivní."""
         if trade is None or not self.connected:
             return
-        # Vyplněný, zrušený i rušený příkaz TWS odmítá hlášením,
-        # které by uživateli vyskočilo na obrazovku
-        if trade.orderStatus.status not in OrderStatus.ActiveStates:
+        # Vyplněný, zrušený i rušený příkaz TWS odmítá - viz CANCELLABLE_STATES
+        if trade.orderStatus.status not in CANCELLABLE_STATES:
             return
         try:
             self._submit_cancel(trade)
@@ -607,7 +667,9 @@ class IBService:
                 continue
             # Pod jednou značkou může být více záznamů; přednost má ten vyplněnější
             drivejsi = nalezene.get(ref)
-            if drivejsi is not None and drivejsi.orderStatus.filled >= trade.orderStatus.filled:
+            if drivejsi is not None and filled_quantity(drivejsi.orderStatus) >= filled_quantity(
+                trade.orderStatus
+            ):
                 continue
             nalezene[ref] = trade
         return nalezene
@@ -649,7 +711,8 @@ class IBService:
             # Vlastní příkazy pozná aplikace podle značky v orderRef
             if parse_order_ref(trade.order.orderRef or "") is not None:
                 continue
-            # Vyplněný, zrušený ani zamítnutý příkaz už kontrakt neblokuje
+            # Vyplněný, zrušený ani zamítnutý příkaz už kontrakt neblokuje.
+            # Rušený (PendingCancel) blokuje dál - vyplnění může ještě dorazit
             if trade.orderStatus.status not in OrderStatus.ActiveStates:
                 continue
             nalezene[contract.conId] = contract.localSymbol or contract.symbol
@@ -700,16 +763,13 @@ class IBService:
             rozklad = parse_order_ref(fill.execution.orderRef or "")
             if rozklad is None:
                 continue
-            castka = fill.commissionReport.commission
-            # TWS u neznámé provize posílá "nenastavenou" hodnotu 1.8e308,
-            # před doručením zprávy je hodnota nulová - obojí se zahazuje
-            if not isinstance(castka, (int, float)) or not math.isfinite(castka) or not castka:
+            # Před doručením zprávy o provizi i u neznámé provize je hodnota
+            # None (ib_async 3.0), nulová provize se také nezapočítává
+            castka = to_float(fill.commissionReport.commissionAndFees)
+            if not castka:
                 continue
             position_id, druh = rozklad
-            nalezene.setdefault(position_id, {})[fill.execution.execId] = (
-                druh,
-                float(castka),
-            )
+            nalezene.setdefault(position_id, {})[fill.execution.execId] = (druh, castka)
         return nalezene
 
     async def positions(self) -> dict[int, PositionInfo]:
@@ -732,13 +792,15 @@ class IBService:
         z TWS - proto ji smí volat i monitorovací smyčka při každém průchodu,
         aniž by tím do TWS posílala dotaz.
         """
+        # Množství pozice je v ib_async Decimal, nevyplněné None - převádí se
+        # na float, s nímž počítá zbytek aplikace
         return {
             p.contract.conId: PositionInfo(
                 conid=p.contract.conId,
-                quantity=p.position,
+                quantity=mnozstvi,
                 label=p.contract.localSymbol or p.contract.symbol,
                 symbol=p.contract.symbol,
             )
             for p in self.ib.positions()
-            if p.contract.secType == "OPT" and p.position
+            if p.contract.secType == "OPT" and (mnozstvi := to_float(p.position))
         }

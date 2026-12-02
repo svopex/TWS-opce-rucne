@@ -13,8 +13,8 @@ VENV=".venv"
 najdi_python() {
   for kandidat in python3 python; do
     if command -v "$kandidat" >/dev/null 2>&1; then
-      # Aplikace vyžaduje Python 3.10 nebo novější
-      if "$kandidat" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+      # Aplikace vyžaduje Python 3.11 nebo novější (podmínka knihovny ib_async 3)
+      if "$kandidat" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
         echo "$kandidat"
         return 0
       fi
@@ -25,7 +25,7 @@ najdi_python() {
 
 if [ ! -d "$VENV" ]; then
   PYTHON="$(najdi_python)" || {
-    echo "Nenalezen Python 3.10 nebo novější. Nainstalujte jej z https://www.python.org/downloads/" >&2
+    echo "Nenalezen Python 3.11 nebo novější. Nainstalujte jej z https://www.python.org/downloads/" >&2
     exit 1
   }
   echo "Zakládám virtuální prostředí ($("$PYTHON" --version)) ..."

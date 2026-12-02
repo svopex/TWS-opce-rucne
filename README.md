@@ -57,8 +57,19 @@ stisku tlačítka a zaokrouhluje se na minimální tik kontraktu.
 
 ## Instalace a spuštění
 
-Vyžaduje **Python 3.10 nebo novější** a běžící **TWS** (nebo IB Gateway)
-s povoleným API.
+Vyžaduje **Python 3.11 nebo novější** a běžící **TWS** (nebo IB Gateway)
+**ve verzi 10.51 nebo novější** s povoleným API. Aplikace používá knihovnu
+`ib_async` 3, která mluví s TWS už jen protokolem protobuf - ke starší TWS
+se nepřipojí (IBKR od prosince 2026 starší verze pro API stejně nepovoluje).
+
+Kdo má virtuální prostředí `.venv` ze starší verze aplikace (s `ib_async` 2),
+musí závislosti jednou ručně aktualizovat - spouštěcí skript je instaluje jen
+při zakládání prostředí:
+
+```bash
+.venv/bin/pip install --upgrade -r requirements.txt          # macOS / Linux
+.venv\Scripts\pip.exe install --upgrade -r requirements.txt  # Windows
+```
 
 **macOS / Linux**
 
