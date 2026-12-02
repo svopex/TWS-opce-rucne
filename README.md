@@ -444,7 +444,8 @@ ještě drží a s jakým výsledkem:
 - **seznam držených pozic** s živým P/L, který tiká spolu se zbytkem aplikace,
 - **seznam ukončených pozic** s nákupní a průměrnou prodejní cenou, dobou
   držení a pruhem, který obchody porovnává mezi sebou,
-- **křivku průběhu dne** - kumulovaný realizovaný výsledek po provizích,
+- **křivku průběhu dne** - kumulovaný realizovaný výsledek po provizích;
+  osa x čísluje obchody v pořadí ukončení (#1, #2, …),
 - **sloupcový graf podle tickeru**.
 
 Přepínač **Dnes / Vše** rozhoduje o rozsahu: *Dnes* bere pozice založené

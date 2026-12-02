@@ -706,7 +706,8 @@ class ReportDialog:
     def _vykresli_krivku(self, podklad: report.DenniReport) -> None:
         """
         Křivka kumulovaného realizovaného výsledku po provizích - jak se den
-        vyvíjel. Začíná v nule, každý další bod patří jedné ukončené pozici.
+        vyvíjel. Začíná v nule, každý další bod patří jedné ukončené pozici
+        a na ose x nese její pořadové číslo.
         """
         # Prázdný graf by ukazoval jen holé osy - místo něj se zobrazí hláška
         self.graf_krivka.set_visibility(bool(podklad.krivka))
@@ -720,7 +721,9 @@ class ReportDialog:
         self._podpis_krivka = podpis
 
         barvy = self._barvy()
-        kategorie = ["start"] + [f"{cas:%H:%M}" for cas, _ in podklad.krivka]
+        # Osa x čísluje obchody v pořadí ukončení. Podle času by v rozsahu „Vše"
+        # nesly stejný popisek obchody z různých dnů i ty ukončené v tutéž minutu.
+        kategorie = ["start"] + [f"#{poradi}" for poradi in range(1, len(podklad.krivka) + 1)]
         hodnoty = [0.0] + [round(hodnota, 2) for _, hodnota in podklad.krivka]
         # Barva křivky se řídí tím, jak den skončil
         kladny = hodnoty[-1] >= 0
