@@ -721,9 +721,10 @@ class ReportDialog:
         self._podpis_krivka = podpis
 
         barvy = self._barvy()
-        # Osa x čísluje obchody v pořadí ukončení. Podle času by v rozsahu „Vše"
-        # nesly stejný popisek obchody z různých dnů i ty ukončené v tutéž minutu.
-        kategorie = ["start"] + [f"#{poradi}" for poradi in range(1, len(podklad.krivka) + 1)]
+        # Osa x čísluje obchody v pořadí ukončení, výchozí bod má číslo 0.
+        # Podle času by v rozsahu „Vše" nesly stejný popisek obchody z různých
+        # dnů i ty ukončené v tutéž minutu.
+        kategorie = [str(poradi) for poradi in range(len(podklad.krivka) + 1)]
         hodnoty = [0.0] + [round(hodnota, 2) for _, hodnota in podklad.krivka]
         # Barva křivky se řídí tím, jak den skončil
         kladny = hodnoty[-1] >= 0
